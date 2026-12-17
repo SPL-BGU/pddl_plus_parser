@@ -209,3 +209,19 @@ def test_contains_when_item_inside_a_nested_precondition_returns_true(
     test_inner_precondition.add_condition(tested_predicate)
     simple_precondition.add_condition(test_inner_precondition)
     assert tested_predicate in simple_precondition
+
+
+def test_to_pddl_emits_equality_and_inequality_conditions_in_sorted_order_regardless_of_insertion_order():
+    pairs = [("?b", "?c"), ("?a", "?d"), ("?a", "?b")]
+    outputs = []
+    for ordering in (pairs, list(reversed(pairs))):
+        precondition = Precondition("and")
+        for pair in ordering:
+            precondition.equality_preconditions.add(pair)
+            precondition.inequality_preconditions.add(pair)
+        outputs.append(str(precondition))
+
+    assert outputs[0] == outputs[1]
+    assert outputs[0].index("(= ?a ?b)") < outputs[0].index("(= ?a ?d)") < outputs[0].index("(= ?b ?c)")
+    assert (outputs[0].index("(not (= ?a ?b))") < outputs[0].index("(not (= ?a ?d))")
+            < outputs[0].index("(not (= ?b ?c))"))
