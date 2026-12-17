@@ -57,10 +57,10 @@ class Precondition:
         )
         combined_conditions = "\n\t".join(compound_preconditions)
         equality_conditions = "\n\t".join(
-            [f"(= {o1} {o2})" for o1, o2 in self.equality_preconditions]
+            sorted([f"(= {o1} {o2})" for o1, o2 in self.equality_preconditions])
         )
         inequality_conditions = "\n\t".join(
-            [f"(not (= {o1} {o2}))" for o1, o2 in self.inequality_preconditions]
+            sorted([f"(not (= {o1} {o2}))" for o1, o2 in self.inequality_preconditions])
         )
         return f"({self.binary_operator} {combined_conditions}{equality_conditions}{inequality_conditions})"
 
