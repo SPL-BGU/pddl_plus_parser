@@ -14,10 +14,21 @@ from pddl_plus_parser.models import (
     State,
     GroundedPredicate,
     NumericalExpressionTree,
+    PDDLFunction,
 )
 from pddl_plus_parser.multi_agent.common import create_initial_state, apply_actions
 
 PLAN_COMPONENT_REGEX = r"[\d+ : ]?\(([\w+\s?-]+)\)"
+NEGATED_LITERAL_REGEX = re.compile(r"\(not (\(.*\))\)")
+
+
+def _bare_literal(representation: str) -> str:
+    """Strips a negation, so that a delete effect and a precondition name the same literal.
+
+    The parser renders a negative literal as ``(not (p a b))`` and a positive one as ``(p a b)``.
+    """
+    match = NEGATED_LITERAL_REGEX.fullmatch(representation)
+    return match.group(1) if match else representation
 
 
 class PlanConverter:
@@ -60,26 +71,34 @@ class PlanConverter:
 
     def _extract_grounded_preconditions(
         self, operator: Operator
-    ) -> Tuple[Set[str], Set[str]]:
-        """Extracts the grounded discrete preconditions of the operator.
+    ) -> Tuple[Set[str], Set[str], Set[str]]:
+        """Extracts the grounded preconditions of the operator.
+
+        Iterating a grounded precondition flattens its nested conditions and yields
+        ``(binary operator, condition)`` pairs.
 
         :param operator: the operator.
-        :return: the grounded preconditions.
+        :return: the positive literals, the negated literals (both as bare literals), and every
+            numeric function that appears in a numeric precondition.
         """
         self.logger.debug("Extracting the grounded preconditions of the operator!")
-        discrete_preconditions = set()
+        positive_preconditions = set()
+        negative_preconditions = set()
         numeric_preconditions = set()
-        for precondition in operator.grounded_preconditions:
+        for _, precondition in operator.grounded_preconditions:
             if isinstance(precondition, GroundedPredicate):
-                discrete_preconditions.add(precondition.untyped_representation)
+                literal = _bare_literal(precondition.untyped_representation)
+                if precondition.is_positive:
+                    positive_preconditions.add(literal)
+                else:
+                    negative_preconditions.add(literal)
 
-            if isinstance(precondition, NumericalExpressionTree):
-                affected_variable = precondition.root.children[
-                    0
-                ].value.untyped_representation
-                numeric_preconditions.add(affected_variable)
+            elif isinstance(precondition, NumericalExpressionTree):
+                for node in precondition:
+                    if node.is_leaf and isinstance(node.value, PDDLFunction):
+                        numeric_preconditions.add(node.value.untyped_representation)
 
-        return discrete_preconditions, numeric_preconditions
+        return positive_preconditions, negative_preconditions, numeric_preconditions
 
     def _extract_grounded_effects(
         self, operator: Operator
@@ -87,7 +106,8 @@ class PlanConverter:
         """Extracts the grounded add and delete effects of the operator.
 
         :param operator: the operator.
-        :return: the grounded add, delete and affected numeric functions.
+        :return: the grounded add effects, the delete effects as bare literals, and the
+            affected numeric functions.
         """
         self.logger.debug(
             "Extracting the grounded add and delete effects of the operator!"
@@ -100,7 +120,7 @@ class PlanConverter:
                 if discrete_effect.is_positive:
                     add_effects.add(discrete_effect.untyped_representation)
                 else:
-                    delete_effects.add(discrete_effect.untyped_representation)
+                    delete_effects.add(_bare_literal(discrete_effect.untyped_representation))
 
             for numeric_effect in effect.grounded_numeric_effects:
                 affected_variable = numeric_effect.root.children[
@@ -111,24 +131,34 @@ class PlanConverter:
         return add_effects, delete_effects, numeric_effects
 
     def _validate_well_defined_action_insertion(
-        self, combined_actions: List[ActionCall], next_action: Operator
+        self,
+        combined_actions: List[ActionCall],
+        next_action: Operator,
+        should_validate_interference: bool = True,
     ) -> bool:
-        """Validates whether the actions' inserting the new grounded action is still are well-defined.
+        """Validates that adding the new grounded action keeps the joint action well-defined.
 
-        We define a contradiction as the following:
-            If a fluent and its negation exist in the same time, then it is considered a contradiction.
-
-        Note: extending to numeric actions is easy when considering that two actions cannot change the same function at
-        the same time.
+        The new action may join the joint action only if it does not interfere with the actions
+        already in it, in either direction:
+            - no add/delete clash: one action adds a literal that another deletes;
+            - no action deletes a positive precondition of another, or adds a negated one;
+            - no two actions write the same numeric function;
+            - no action writes a numeric function that appears in a numeric precondition of
+              another;
+            - no two actions read the same numeric function in their numeric preconditions
+              (stricter than non-interference).
 
         :param combined_actions: the currently constructed joint action.
         :param next_action: the new action to consider to add to the joint action.
-        :return: whether the grounded literals are well-defined.
+        :param should_validate_interference: whether to apply every rule above. If False, only
+            the shared numeric writer is checked, so interacting actions may share a step.
+        :return: whether the joint action stays well-defined with the new action.
         """
         self.logger.debug("Validating that the literals are well-defined!")
         accumulated_add_effects = set()
         accumulated_delete_effects = set()
-        accumulated_discrete_preconditions = set()
+        accumulated_positive_preconditions = set()
+        accumulated_negative_preconditions = set()
         accumulated_affected_numeric_functions = set()
         accumulated_precondition_numeric_functions = set()
         for action_call in combined_actions:
@@ -141,57 +171,45 @@ class PlanConverter:
                 action_call.parameters,
             )
             op.ground()
-            (
-                action_add_effect,
-                action_del_effect,
-                numeric_effects,
-            ) = self._extract_grounded_effects(op)
-            accumulated_add_effects.update(action_add_effect)
-            accumulated_delete_effects.update(action_del_effect)
+            action_add_effects, action_del_effects, numeric_effects = self._extract_grounded_effects(op)
+            accumulated_add_effects.update(action_add_effects)
+            accumulated_delete_effects.update(action_del_effects)
             accumulated_affected_numeric_functions.update(numeric_effects)
-            (
-                discrete_preconditions,
-                numeric_preconditions,
-            ) = self._extract_grounded_preconditions(op)
-            accumulated_discrete_preconditions.update(discrete_preconditions)
+            positive_preconditions, negative_preconditions, numeric_preconditions = (
+                self._extract_grounded_preconditions(op)
+            )
+            accumulated_positive_preconditions.update(positive_preconditions)
+            accumulated_negative_preconditions.update(negative_preconditions)
             accumulated_precondition_numeric_functions.update(numeric_preconditions)
 
-        (
-            next_action_add_effects,
-            next_action_del_effects,
-            numeric_effects,
-        ) = self._extract_grounded_effects(next_action)
-        (
-            next_action_discrete_preconditions,
-            next_action_numeric_preconditions,
-        ) = self._extract_grounded_preconditions(next_action)
-
-        return not (
-            len(accumulated_add_effects.intersection(next_action_del_effects)) > 0
-            or len(accumulated_delete_effects.intersection(next_action_add_effects)) > 0
-            or len(
-                accumulated_discrete_preconditions.intersection(next_action_del_effects)
-            )
-            > 0
-            or len(accumulated_affected_numeric_functions.intersection(numeric_effects))
-            > 0
-            or len(
-                accumulated_precondition_numeric_functions.intersection(numeric_effects)
-            )
-            > 0
-            or len(
-                accumulated_affected_numeric_functions.intersection(
-                    next_action_numeric_preconditions
-                )
-            )
-            > 0
-            or len(
-                accumulated_precondition_numeric_functions.intersection(
-                    next_action_numeric_preconditions
-                )
-            )
-            > 0
+        next_add_effects, next_del_effects, next_numeric_effects = self._extract_grounded_effects(next_action)
+        next_positive_preconditions, next_negative_preconditions, next_numeric_preconditions = (
+            self._extract_grounded_preconditions(next_action)
         )
+
+        if not should_validate_interference:
+            return not (accumulated_affected_numeric_functions & next_numeric_effects)
+
+        conflicts = (
+            # add/delete clash
+            (accumulated_add_effects & next_del_effects)
+            or (accumulated_delete_effects & next_add_effects)
+            # a delete of the other's positive precondition, in either direction
+            or (accumulated_positive_preconditions & next_del_effects)
+            or (accumulated_delete_effects & next_positive_preconditions)
+            # an add of the other's negated precondition, in either direction
+            or (accumulated_negative_preconditions & next_add_effects)
+            or (accumulated_add_effects & next_negative_preconditions)
+            # numeric: a shared writer, or a write of the other's precondition function
+            or (accumulated_affected_numeric_functions & next_numeric_effects)
+            or (accumulated_precondition_numeric_functions & next_numeric_effects)
+            or (accumulated_affected_numeric_functions & next_numeric_preconditions)
+            # numeric: a function read by both
+            or (accumulated_precondition_numeric_functions & next_numeric_preconditions)
+        )
+        if conflicts:
+            self.logger.debug(f"The new action interferes with the joint action on {sorted(conflicts)}")
+        return not conflicts
 
     def _validate_well_defined_joint_action(
         self,
@@ -254,8 +272,12 @@ class PlanConverter:
         if not next_action_op.is_applicable(current_state):
             return False
 
+        # Turning the concurrency constraint off lets actions interact freely, as before: the
+        # interference rules apply only while it is on.
         return self._validate_well_defined_action_insertion(
-            combined_actions, next_action_op
+            combined_actions,
+            next_action_op,
+            should_validate_interference=should_validate_concurrency_constraint,
         )
 
     def _create_joint_actions(

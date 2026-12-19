@@ -245,3 +245,60 @@ def test_convert_plan_when_some_actions_contain_effects_that_delete_precondition
     for joint_action in short_joint_actions:
         assert "[(nop ),(nop ),(unload depot2 hoist2 crate3 truck0),(nop ),(nop ),(nop ),(nop ),(nop ),(drive driver0 truck0 depot2 depot0),(nop ),(nop ),(nop )]" != str(
             joint_action)
+
+
+def _depots_insertion_is_valid(converter: PlanConverter, domain: Domain, earlier: list, later: list) -> bool:
+    op = Operator(domain.actions[later[0]], domain, later[1:])
+    op.ground()
+    return converter._validate_well_defined_action_insertion(
+        [ActionCall(name=earlier[0], grounded_parameters=earlier[1:])], next_action=op)
+
+
+def test_extract_grounded_preconditions_returns_literals_and_every_numeric_function(
+        satellite_numeric_plan_converter: PlanConverter, satellite_numeric_domain: Domain):
+    op = Operator(satellite_numeric_domain.actions["turn_to"], satellite_numeric_domain,
+                  ["satellite1", "groundstation3", "star4"])
+    op.ground()
+    positive, negative, numeric = satellite_numeric_plan_converter._extract_grounded_preconditions(op)
+    assert positive == {"(pointing satellite1 star4)"}
+    assert negative == set()
+    assert numeric == {"(fuel satellite1)", "(slew_time groundstation3 star4)"}
+
+
+def test_extract_grounded_effects_returns_delete_effects_as_bare_literals(
+        depots_plan_converter: PlanConverter, depots_domain: Domain):
+    op = Operator(depots_domain.actions["lift"], depots_domain, ["depot0", "hoist0", "crate0", "pallet0"])
+    op.ground()
+    _, delete_effects, _ = depots_plan_converter._extract_grounded_effects(op)
+    assert "(clear crate0)" in delete_effects
+    assert not any(effect.startswith("(not ") for effect in delete_effects)
+
+
+def test_validate_well_defined_action_insertion_returns_false_when_earlier_action_deletes_a_precondition_of_the_new_one(
+        depots_plan_converter: PlanConverter, depots_domain: Domain):
+    # lift deletes (clear crate0); dropping onto crate0 requires it.
+    assert not _depots_insertion_is_valid(depots_plan_converter, depots_domain,
+                                          ["lift", "depot0", "hoist0", "crate0", "pallet0"],
+                                          ["drop", "depot1", "hoist1", "crate1", "crate0"])
+
+
+def test_validate_well_defined_action_insertion_returns_false_when_new_action_deletes_a_precondition_of_an_earlier_one(
+        depots_plan_converter: PlanConverter, depots_domain: Domain):
+    assert not _depots_insertion_is_valid(depots_plan_converter, depots_domain,
+                                          ["drop", "depot1", "hoist1", "crate1", "crate0"],
+                                          ["lift", "depot0", "hoist0", "crate0", "pallet0"])
+
+
+def test_validate_well_defined_action_insertion_returns_false_when_one_action_adds_what_the_other_deletes(
+        depots_plan_converter: PlanConverter, depots_domain: Domain):
+    # lift adds (clear pallet0); dropping onto pallet0 deletes it.
+    assert not _depots_insertion_is_valid(depots_plan_converter, depots_domain,
+                                          ["lift", "depot0", "hoist0", "crate0", "pallet0"],
+                                          ["drop", "depot1", "hoist1", "crate1", "pallet0"])
+
+
+def test_validate_well_defined_action_insertion_returns_true_when_actions_do_not_interfere(
+        depots_plan_converter: PlanConverter, depots_domain: Domain):
+    assert _depots_insertion_is_valid(depots_plan_converter, depots_domain,
+                                      ["lift", "depot0", "hoist0", "crate0", "pallet0"],
+                                      ["drop", "depot1", "hoist1", "crate1", "pallet1"])
